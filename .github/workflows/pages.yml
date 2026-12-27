@@ -1,0 +1,92 @@
+name: Publish verified section
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '42 */3 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      snapshot: ${{ steps.check.outputs.snapshot }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: node --test test/*.test.mjs
+      - id: check
+        run: node src/release.mjs plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@v6
+        if: steps.check.outputs.changed == 'true'
+        with:
+          repository: huarunwin/huarunwin.github.io
+          ref: ${{ steps.check.outputs.adapter }}
+          path: adapter
+          persist-credentials: false
+          sparse-checkout: |
+            src
+      - uses: actions/checkout@v6
+        if: steps.check.outputs.changed == 'true'
+        with:
+          ref: ${{ steps.check.outputs.snapshot }}
+          path: snapshot
+          persist-credentials: false
+      - name: Build and verify the approved public tree
+        if: steps.check.outputs.changed == 'true'
+        env:
+          SNAPSHOT: ${{ steps.check.outputs.snapshot }}
+          ADAPTER: ${{ steps.check.outputs.adapter }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git -C snapshot rev-parse HEAD)" = "$SNAPSHOT"
+          test "$(git -C adapter rev-parse HEAD)" = "$ADAPTER"
+          npm ci --prefix adapter --ignore-scripts --no-audit --no-fund
+          node adapter/src/project.mjs "${GITHUB_REPOSITORY#*/}" snapshot dist "$SNAPSHOT" "$GITHUB_SHA" "$ADAPTER"
+          node src/release.mjs verify
+      - uses: actions/upload-pages-artifact@v5
+        if: steps.check.outputs.changed == 'true'
+        with:
+          path: dist
+  deploy:
+    if: needs.build.outputs.changed == 'true'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v5
+        id: publish
+  verify-live:
+    needs: [build, deploy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: node src/release.mjs live
+        env:
+          SNAPSHOT: ${{ needs.build.outputs.snapshot }}
